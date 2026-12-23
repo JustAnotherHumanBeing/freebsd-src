@@ -106,6 +106,11 @@ struct ubt_hci_event_command_compl {
 	 offsetof(struct ubt_hci_event_command_compl, numpkt))
 
 
+struct ubt_isoc_config_msg {
+	struct usb_proc_msg	hdr;
+	struct ubt_softc		*sc;
+};
+
 /* USB device softc structure */
 struct ubt_softc {
 	device_t		sc_dev;		/* for debug printf */
@@ -123,6 +128,7 @@ struct ubt_softc {
 #define	UBT_STAT_RESET(sc)	bzero(&(sc)->sc_stat, sizeof((sc)->sc_stat))
 
 	/* USB device specific */
+	struct usb_device	*sc_udev;
 	struct mtx		sc_if_mtx;	/* interfaces lock */
 	struct usb_xfer	*sc_xfer[UBT_N_TRANSFER];
 
@@ -141,7 +147,32 @@ struct ubt_softc {
 
 	/* SCO data */
 	struct ng_bt_mbufq	sc_scoq;	/* SCO data queue */
-	struct mbuf		*sc_isoc_in_buffer; /* SCO reassembly buffer */
+	uint8_t			sc_isoc_in_buffer[sizeof(ng_hci_scodata_pkt_t) +
+				    NG_HCI_SCO_PKT_SIZE];
+	unsigned int		sc_isoc_in_bytes; /* bytes including packet type */
+
+	/* Voice configuration, protected by the USB explore process mutex. */
+	struct ubt_isoc_config_msg sc_isoc_config_msg[2];
+	uint8_t			sc_isoc_handles[0x1000 / NBBY];
+	unsigned int		sc_isoc_count;
+	uint8_t			sc_msbc_handles[0x1000 / NBBY];
+	unsigned int		sc_msbc_count;
+	uint8_t			sc_iface_index[2];
+	uint8_t			sc_isoc_alt; /* active descriptor index */
+	uint8_t			sc_isoc_alt_setting;
+	uint8_t			sc_isoc_alt_index[7];
+	uint8_t			sc_isoc_alt_valid;
+	uint8_t			sc_isoc_alt_default;
+	uint8_t			sc_isoc_alt_default_setting;
+	uint16_t		sc_isoc_voice;
+	uint16_t		sc_isoc_voice_pending;
+	bool			sc_isoc_voice_valid;
+	bool			sc_isoc_voice_pending_valid;
+	bool			sc_isoc_voice_override;
+	bool			sc_isoc_warned;
+	bool			sc_isoc_enabled;
+	bool			sc_isoc_dying;
+	bool			sc_isoc_active; /* explore callback owns this */
 
 	/* Netgraph specific */
 	node_p			sc_node;	/* pointer back to node */
@@ -151,10 +182,10 @@ struct ubt_softc {
 	int			sc_task_flags;	/* task flags */
 #define UBT_FLAG_T_PENDING	(1 << 0)	/* task pending */
 #define UBT_FLAG_T_STOP_ALL	(1 << 1)	/* stop all xfers */
-#define UBT_FLAG_T_START_ALL	(1 << 2)	/* start all read and isoc
-						   write xfers */
+#define UBT_FLAG_T_START_ALL	(1 << 2)	/* start interface 0 read xfers */
 #define UBT_FLAG_T_START_CTRL	(1 << 3)	/* start control xfer (write) */
 #define UBT_FLAG_T_START_BULK	(1 << 4)	/* start bulk xfer (write) */
+#define UBT_FLAG_T_START_SCO	(1 << 5)	/* request voice write kick */
 
 	struct task		sc_task;
 };

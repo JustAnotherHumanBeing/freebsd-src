@@ -116,6 +116,7 @@
 #include <dev/usb/usb.h>
 #include <dev/usb/usbdi.h>
 #include <dev/usb/usbdi_util.h>
+#include <dev/usb/usb_process.h>
 
 #define	USB_DEBUG_VAR usb_debug
 #include <dev/usb/usb_debug.h>
@@ -266,6 +267,14 @@ static usb_callback_t	ubt_isoc_write_callback;
 
 static int		ubt_fwd_mbuf_up(ubt_softc_p, struct mbuf **);
 static int		ubt_isoc_read_one_frame(struct usb_xfer *, int);
+static int		ubt_isoc_discover(struct ubt_softc *);
+static uint8_t		ubt_isoc_select(struct ubt_softc *, uint8_t *, bool *);
+static void		ubt_isoc_command(struct ubt_softc *, struct mbuf *);
+static void		ubt_isoc_voice(struct ubt_softc *, uint16_t);
+static void		ubt_isoc_event(struct usb_xfer *, int);
+static void		ubt_isoc_reset(struct ubt_softc *);
+static void		ubt_isoc_kick(struct ubt_softc *);
+static usb_proc_callback_t ubt_isoc_configure;
 
 /*
  * USB config
@@ -664,11 +673,8 @@ ubt_attach(device_t dev)
 {
 	struct usb_attach_arg		*uaa = device_get_ivars(dev);
 	struct ubt_softc		*sc = device_get_softc(dev);
-	struct usb_endpoint_descriptor	*ed;
-	struct usb_interface_descriptor *id;
 	struct usb_interface		*iface[2];
-	uint32_t			wMaxPacketSize;
-	uint8_t				alt_index, i, j;
+	uint8_t				i;
 	uint8_t				iface_index[2];
 
 	device_set_usb_desc(dev);
@@ -680,6 +686,7 @@ ubt_attach(device_t dev)
 	iface[1] = usbd_get_iface(uaa->device, iface_index[1]);
 
 	sc->sc_dev = dev;
+	sc->sc_udev = uaa->device;
 	sc->sc_debug = NG_UBT_WARN_LEVEL;
 
 	/*
@@ -725,6 +732,11 @@ ubt_attach(device_t dev)
 
 	/* initialize glue task */
 	TASK_INIT(&sc->sc_task, 0, ubt_task, sc);
+	for (i = 0; i < nitems(sc->sc_isoc_config_msg); i++) {
+		sc->sc_isoc_config_msg[i].hdr.pm_callback = ubt_isoc_configure;
+		sc->sc_isoc_config_msg[i].sc = sc;
+	}
+	memcpy(sc->sc_iface_index, iface_index, sizeof(iface_index));
 
 	/*
 	 * Configure Bluetooth USB device. Discover all required USB
@@ -744,57 +756,23 @@ ubt_attach(device_t dev)
 	 * configurations with different packet size.
 	 */
 
-	/*
-	 * For interface #1 search alternate settings, and find
-	 * the descriptor with the largest wMaxPacketSize
-	 */
-
-	wMaxPacketSize = 0;
-	alt_index = 0;
-	i = 0;
-	j = 0;
-	ed = NULL;
-
-	/* 
-	 * Search through all the descriptors looking for the largest
-	 * packet size:
-	 */
-	while ((ed = (struct usb_endpoint_descriptor *)usb_desc_foreach(
-	    usbd_get_config_descriptor(uaa->device), 
-	    (struct usb_descriptor *)ed))) {
-		if ((ed->bDescriptorType == UDESC_INTERFACE) &&
-		    (ed->bLength >= sizeof(*id))) {
-			id = (struct usb_interface_descriptor *)ed;
-			i = (id->bInterfaceNumber == iface[1]->idesc->bInterfaceNumber);
-			j = id->bAlternateSetting;
-		}
-
-		if ((ed->bDescriptorType == UDESC_ENDPOINT) &&
-		    (ed->bLength >= sizeof(*ed)) &&
-		    (i != 0)) {
-			uint32_t temp;
-
-			temp = usbd_get_max_frame_length(
-			    ed, NULL, usbd_get_speed(uaa->device));
-			if (temp > wMaxPacketSize) {
-				wMaxPacketSize = temp;
-				alt_index = j;
-			}
-		}
+	/* Discover descriptor indices independently of bAlternateSetting. */
+	if (ubt_isoc_discover(sc) != 0) {
+		UBT_ALERT(sc, "could not discover idle setting for interface 1\n");
+		goto detach;
 	}
-
-	/* Set alt configuration on interface #1 only if we found it */
-	if (wMaxPacketSize > 0 &&
-	    usbd_set_alt_interface_index(uaa->device, iface_index[1], alt_index)) {
-		UBT_ALERT(sc, "could not set alternate setting %d " \
-			"for interface 1!\n", alt_index);
+	/* An explicit loader opt-out never selects a voice setting. */
+	sc->sc_isoc_enabled = ng_usb_isoc_enable &&
+	    sc->sc_isoc_alt_default != sc->sc_isoc_alt_index[0];
+	if (usbd_set_alt_interface_index(uaa->device, iface_index[1],
+	    sc->sc_isoc_alt_index[0])) {
+		UBT_ALERT(sc, "could not select idle setting for interface 1\n");
 		goto detach;
 	}
 
-	/* Setup transfers for both interfaces */
+	/* Interface 1 transfers are configured by the USB explore process. */
 	if (usbd_transfer_setup(uaa->device, iface_index, sc->sc_xfer, ubt_config,
-			ng_usb_isoc_enable ? UBT_N_TRANSFER : UBT_IF_1_ISOC_DT_RD1,
-			sc, &sc->sc_if_mtx)) {
+	    UBT_IF_1_ISOC_DT_RD1, sc, &sc->sc_if_mtx)) {
 		UBT_ALERT(sc, "could not allocate transfers\n");
 		goto detach;
 	}
@@ -820,6 +798,13 @@ ubt_detach(device_t dev)
 {
 	struct ubt_softc	*sc = device_get_softc(dev);
 	node_p			node = sc->sc_node;
+
+	/* No callback may schedule voice reconfiguration past this point. */
+	usb_proc_explore_lock(sc->sc_udev);
+	sc->sc_isoc_dying = true;
+	usb_proc_explore_mwait(sc->sc_udev,
+	    &sc->sc_isoc_config_msg[0], &sc->sc_isoc_config_msg[1]);
+	usb_proc_explore_unlock(sc->sc_udev);
 
 	/* Destroy Netgraph node */
 	if (node != NULL) {
@@ -964,12 +949,16 @@ send_next:
 		usbd_xfer_set_frame_len(xfer, 1, m->m_pkthdr.len);
 		usbd_xfer_set_frames(xfer, 2);
 
+		ubt_isoc_command(sc, m);
 		NG_FREE_M(m);
 
 		usbd_transfer_submit(xfer);
 		break;
 
 	default: /* Error */
+		usb_proc_explore_lock(sc->sc_udev);
+		sc->sc_isoc_voice_pending_valid = false;
+		usb_proc_explore_unlock(sc->sc_udev);
 		if (error != USB_ERR_CANCELLED) {
 			UBT_WARN(sc, "control transfer failed: %s\n",
 				usbd_errstr(error));
@@ -1004,6 +993,8 @@ ubt_intr_read_callback(struct usb_xfer *xfer, usb_error_t error)
 
 	switch (USB_GET_STATE(xfer)) {
 	case USB_ST_TRANSFERRED:
+		/* Track disconnects even if the event mbuf cannot be allocated. */
+		ubt_isoc_event(xfer, actlen);
 		/* Allocate a new mbuf */
 		MGETHDR(m, M_NOWAIT, MT_DATA);
 		if (m == NULL) {
@@ -1249,6 +1240,463 @@ send_next:
 } /* ubt_bulk_write_callback */
 
 /*
+ * Preserve the USB descriptor index: SET_INTERFACE consumes an index here,
+ * whereas the Bluetooth transport table names bAlternateSetting values.
+ * Recognize the standard CVSD entries only with the expected, matching IN/OUT
+ * packet sizes and a 1 ms service interval. Nonstandard devices retain their
+ * largest valid pair as an explicitly reported fallback.
+ */
+static int
+ubt_isoc_discover(struct ubt_softc *sc)
+{
+	static const uint16_t voice_size[] = { 0, 9, 17, 25, 33, 49, 63 };
+	struct usb_idesc_parse_state ps;
+	struct usb_config_descriptor *cd;
+	struct usb_interface_descriptor *id;
+	struct usb_endpoint_descriptor *ed;
+	uint32_t size[2], largest;
+	uint8_t interval[2], seen, dir, setting;
+	bool invalid, interval_1ms;
+
+	memset(&ps, 0, sizeof(ps));
+	cd = usbd_get_config_descriptor(sc->sc_udev);
+	largest = 0;
+	while ((id = usb_idesc_foreach(cd, &ps)) != NULL) {
+		if (ps.iface_index != sc->sc_iface_index[1])
+			continue;
+		setting = id->bAlternateSetting;
+		if (setting == 0 && id->bNumEndpoints == 0) {
+			sc->sc_isoc_alt_index[0] = ps.iface_index_alt;
+			sc->sc_isoc_alt_valid |= 1;
+			continue;
+		}
+		size[0] = size[1] = 0;
+		interval[0] = interval[1] = 0;
+		seen = 0;
+		invalid = false;
+		ed = (struct usb_endpoint_descriptor *)id;
+		while ((ed = usb_edesc_foreach(cd, ed)) != NULL) {
+			if (UE_GET_XFERTYPE(ed->bmAttributes) != UE_ISOCHRONOUS)
+				continue;
+			dir = UE_GET_DIR(ed->bEndpointAddress) == UE_DIR_IN;
+			if (seen & (1 << dir))
+				invalid = true;
+			seen |= 1 << dir;
+			size[dir] = usbd_get_max_frame_length(ed, NULL,
+			    usbd_get_speed(sc->sc_udev));
+			interval[dir] = ed->bInterval;
+		}
+		if (invalid || seen != 3 || size[0] != size[1] ||
+		    interval[0] != interval[1])
+			continue;
+		if (setting == 0) {
+			/* AX211 describes two zero-bandwidth ISO endpoints here. */
+			if (id->bNumEndpoints == 2 && size[0] == 0) {
+				sc->sc_isoc_alt_index[0] = ps.iface_index_alt;
+				sc->sc_isoc_alt_valid |= 1;
+			}
+			continue;
+		}
+		if (size[0] == 0)
+			continue;
+		if (size[0] > largest) {
+			largest = size[0];
+			sc->sc_isoc_alt_default = ps.iface_index_alt;
+			sc->sc_isoc_alt_default_setting = setting;
+		}
+		interval_1ms =
+		    (usbd_get_speed(sc->sc_udev) == USB_SPEED_FULL &&
+		    interval[0] == 1) ||
+		    (usbd_get_speed(sc->sc_udev) == USB_SPEED_HIGH &&
+		    interval[0] == 4);
+		if (setting < nitems(voice_size) && interval_1ms &&
+		    size[0] == voice_size[setting]) {
+			sc->sc_isoc_alt_index[setting] = ps.iface_index_alt;
+			sc->sc_isoc_alt_valid |= 1 << setting;
+		}
+	}
+	if (!(sc->sc_isoc_alt_valid & 1))
+		return (ENXIO);
+	if (largest == 0)
+		sc->sc_isoc_alt_default = sc->sc_isoc_alt_index[0];
+	return (0);
+}
+
+/* Called with the USB explore mutex held. Zero count selects idle. */
+static uint8_t
+ubt_isoc_select(struct ubt_softc *sc, uint8_t *setting, bool *fallback)
+{
+	static const uint8_t cvsd_16bit[] = { 2, 4, 5 };
+	unsigned int count;
+
+	count = sc->sc_isoc_count;
+	*fallback = false;
+	*setting = 0;
+	if (count == 0)
+		return (sc->sc_isoc_alt_index[0]);
+	/* T2 mSBC uses a whole 60-byte H2 frame and a three-byte HCI
+	 * header at alternate 6. Keep the descriptor index, not its label. */
+	if (sc->sc_msbc_count != 0) {
+		if (count == 1 && sc->sc_msbc_count == 1 &&
+		    (sc->sc_isoc_alt_valid & (1 << 6))) {
+			*setting = 6;
+			return (sc->sc_isoc_alt_index[6]);
+		}
+		/* No unverified USB-format fallback for encoded mSBC. */
+		return (sc->sc_isoc_alt_index[0]);
+	}
+	if (count <= nitems(cvsd_16bit) && sc->sc_isoc_voice_valid &&
+	    !sc->sc_isoc_voice_override && (sc->sc_isoc_voice & 0x0303) == 0) {
+		*setting = (sc->sc_isoc_voice & 0x0020) ?
+		    cvsd_16bit[count - 1] : count;
+		if (sc->sc_isoc_alt_valid & (1 << *setting))
+			return (sc->sc_isoc_alt_index[*setting]);
+	}
+	*fallback = true;
+	*setting = sc->sc_isoc_alt_default_setting;
+	return (sc->sc_isoc_alt_default);
+}
+
+/* Update a successfully read/written global setting under the explore lock. */
+static void
+ubt_isoc_voice(struct ubt_softc *sc, uint16_t voice)
+{
+
+	if (sc->sc_isoc_count != 0 && (!sc->sc_isoc_voice_valid ||
+	    sc->sc_isoc_voice != voice))
+		sc->sc_isoc_voice_override = true;
+	sc->sc_isoc_voice = voice;
+	sc->sc_isoc_voice_valid = true;
+	if (!sc->sc_isoc_dying)
+		usb_proc_explore_msignal(sc->sc_udev,
+		    &sc->sc_isoc_config_msg[0], &sc->sc_isoc_config_msg[1]);
+}
+
+/*
+ * Observe commands without changing or issuing any HCI command. The HCI node
+ * serializes command/response pairs. A per-link override cannot be inferred
+ * from a later global read; conservatively retain that uncertainty until a
+ * successful Reset, even if setup fails or all currently open links close.
+ * Another setup can still be pending when the last open link disconnects.
+ */
+static void
+ubt_isoc_command(struct ubt_softc *sc, struct mbuf *m)
+{
+	struct ubt_hci_cmd hdr;
+	ng_hci_setup_sync_con_cp sync;
+	uint16_t voice, opcode;
+	bool write;
+
+	if (!sc->sc_isoc_enabled || m->m_pkthdr.len < (int)sizeof(hdr))
+		return;
+	m_copydata(m, 0, sizeof(hdr), (caddr_t)&hdr);
+	if (m->m_pkthdr.len != (int)sizeof(hdr) + hdr.length)
+		return;
+	opcode = le16toh(hdr.opcode);
+	write = opcode == NG_HCI_OPCODE(NG_HCI_OGF_HC_BASEBAND,
+	    NG_HCI_OCF_WRITE_VOICE_SETTINGS);
+	if (write) {
+		if (hdr.length != sizeof(ng_hci_write_voice_settings_cp))
+			return;
+		m_copydata(m, sizeof(hdr), sizeof(voice), (caddr_t)&voice);
+	} else if (opcode == NG_HCI_OPCODE(NG_HCI_OGF_LINK_CONTROL,
+	    NG_HCI_OCF_SETUP_SYNC_CON)) {
+		if (hdr.length != sizeof(sync))
+			return;
+		m_copydata(m, sizeof(hdr), sizeof(sync), (caddr_t)&sync);
+		voice = sync.voice_setting;
+	} else if (opcode == NG_HCI_OPCODE(NG_HCI_OGF_LINK_CONTROL, 0x0029)) {
+		/* Accept Synchronous Connection Request: Voice_Setting at 16. */
+		if (hdr.length != 21)
+			return;
+		m_copydata(m, sizeof(hdr) + 16, sizeof(voice), (caddr_t)&voice);
+	} else if (opcode == NG_HCI_OPCODE(NG_HCI_OGF_LINK_CONTROL, 0x003d) ||
+	    opcode == NG_HCI_OPCODE(NG_HCI_OGF_LINK_CONTROL, 0x003e)) {
+		/* Enhanced setup/accept encode formats differently. */
+		usb_proc_explore_lock(sc->sc_udev);
+		sc->sc_isoc_voice_override = true;
+		usb_proc_explore_unlock(sc->sc_udev);
+		return;
+	} else {
+		return;
+	}
+	voice = le16toh(voice);
+	usb_proc_explore_lock(sc->sc_udev);
+	if (write) {
+		sc->sc_isoc_voice_pending = voice;
+		sc->sc_isoc_voice_pending_valid = true;
+	} else if (!sc->sc_isoc_voice_valid || voice != sc->sc_isoc_voice) {
+		sc->sc_isoc_voice_override = true;
+	}
+	usb_proc_explore_unlock(sc->sc_udev);
+}
+
+/*
+ * Observe voice format and connection lifecycle before event mbuf allocation.
+ * USB callbacks hold sc_if_mtx; the explore mutex protects the voice state.
+ * The HCI layer still validates and handles the original event independently.
+ */
+static void
+ubt_isoc_event(struct usb_xfer *xfer, int actlen)
+{
+	struct ubt_softc *sc = usbd_xfer_softc(xfer);
+	struct usb_page_cache *pc;
+	struct ubt_hci_evhdr hdr;
+	union {
+		ng_hci_con_compl_ep con;
+		ng_hci_sync_con_compl_ep sync;
+		ng_hci_discon_compl_ep discon;
+		struct {
+			ng_hci_command_compl_ep hdr;
+			uint8_t status;
+		} __packed cmd;
+		struct {
+			ng_hci_command_compl_ep hdr;
+			ng_hci_read_voice_settings_rp rp;
+		} __packed voice;
+	} ep;
+	uint16_t handle;
+	bool add, msbc = false;
+
+	if (!sc->sc_isoc_enabled || actlen < sizeof(hdr))
+		return;
+	pc = usbd_xfer_get_frame(xfer, 0);
+	usbd_copy_out(pc, 0, &hdr, sizeof(hdr));
+	if (actlen != sizeof(hdr) + hdr.length || hdr.length > sizeof(ep))
+		return;
+	usbd_copy_out(pc, sizeof(hdr), &ep, hdr.length);
+
+	add = false;
+	switch (hdr.event) {
+	case NG_HCI_EVENT_CON_COMPL:
+		if (hdr.length != sizeof(ep.con) || ep.con.status != 0 ||
+		    ep.con.link_type != NG_HCI_LINK_SCO)
+			return;
+		handle = le16toh(ep.con.con_handle);
+		add = true;
+		break;
+	case NG_HCI_EVENT_SYNC_CON_COMPL:
+		if (hdr.length != sizeof(ep.sync) || ep.sync.status != 0)
+			return;
+		msbc = ep.sync.link_type == 2 && ep.sync.air_mode == 3 &&
+		    le16toh(ep.sync.rx_pkt_length) == 60 &&
+		    le16toh(ep.sync.tx_pkt_length) == 60;
+		if (!msbc && ep.sync.link_type != NG_HCI_LINK_SCO)
+			return;
+		handle = le16toh(ep.sync.con_handle);
+		add = true;
+		break;
+	case NG_HCI_EVENT_DISCON_COMPL:
+		if (hdr.length != sizeof(ep.discon) || ep.discon.status != 0)
+			return;
+		handle = le16toh(ep.discon.con_handle);
+		break;
+	case NG_HCI_EVENT_COMMAND_COMPL:
+		if (hdr.length == sizeof(ep.cmd) &&
+		    le16toh(ep.cmd.hdr.opcode) == NG_HCI_OPCODE(
+		    NG_HCI_OGF_HC_BASEBAND, NG_HCI_OCF_RESET)) {
+			if (ep.cmd.status == 0)
+				ubt_isoc_reset(sc);
+		} else if (hdr.length == sizeof(ep.voice) &&
+		    le16toh(ep.voice.hdr.opcode) == NG_HCI_OPCODE(
+		    NG_HCI_OGF_HC_BASEBAND, NG_HCI_OCF_READ_VOICE_SETTINGS)) {
+			if (ep.voice.rp.status == 0) {
+				usb_proc_explore_lock(sc->sc_udev);
+				ubt_isoc_voice(sc, le16toh(ep.voice.rp.settings));
+				usb_proc_explore_unlock(sc->sc_udev);
+			}
+		} else if (hdr.length == sizeof(ep.cmd) &&
+		    le16toh(ep.cmd.hdr.opcode) == NG_HCI_OPCODE(
+		    NG_HCI_OGF_HC_BASEBAND, NG_HCI_OCF_WRITE_VOICE_SETTINGS)) {
+			usb_proc_explore_lock(sc->sc_udev);
+			if (ep.cmd.status == 0 && sc->sc_isoc_voice_pending_valid)
+				ubt_isoc_voice(sc, sc->sc_isoc_voice_pending);
+			sc->sc_isoc_voice_pending_valid = false;
+			usb_proc_explore_unlock(sc->sc_udev);
+		}
+		return;
+	default:
+		return;
+	}
+	if (handle > 0x0eff)
+		return;
+
+	usb_proc_explore_lock(sc->sc_udev);
+	if (sc->sc_isoc_dying)
+		goto done;
+	if (add) {
+		if (isset(sc->sc_isoc_handles, handle))
+			goto done;
+		setbit(sc->sc_isoc_handles, handle);
+		sc->sc_isoc_count++;
+		if (msbc) {
+			setbit(sc->sc_msbc_handles, handle);
+			sc->sc_msbc_count++;
+		}
+	} else {
+		if (!isset(sc->sc_isoc_handles, handle))
+			goto done;
+		clrbit(sc->sc_isoc_handles, handle);
+		sc->sc_isoc_count--;
+		if (isset(sc->sc_msbc_handles, handle)) {
+			clrbit(sc->sc_msbc_handles, handle);
+			sc->sc_msbc_count--;
+		}
+	}
+	(void)usb_proc_explore_msignal(sc->sc_udev,
+	    &sc->sc_isoc_config_msg[0], &sc->sc_isoc_config_msg[1]);
+done:
+	usb_proc_explore_unlock(sc->sc_udev);
+}
+
+static void
+ubt_isoc_reset(struct ubt_softc *sc)
+{
+
+	usb_proc_explore_lock(sc->sc_udev);
+	memset(sc->sc_isoc_handles, 0, sizeof(sc->sc_isoc_handles));
+	sc->sc_isoc_count = 0;
+	memset(sc->sc_msbc_handles, 0, sizeof(sc->sc_msbc_handles));
+	sc->sc_msbc_count = 0;
+	sc->sc_isoc_voice_valid = false;
+	sc->sc_isoc_voice_pending_valid = false;
+	sc->sc_isoc_voice_override = false;
+	if (!sc->sc_isoc_dying)
+		(void)usb_proc_explore_msignal(sc->sc_udev,
+		    &sc->sc_isoc_config_msg[0], &sc->sc_isoc_config_msg[1]);
+	usb_proc_explore_unlock(sc->sc_udev);
+}
+
+/* Request a write kick without accessing the explore-owned transfer array. */
+static void
+ubt_isoc_kick(struct ubt_softc *sc)
+{
+
+	usb_proc_explore_lock(sc->sc_udev);
+	if (!sc->sc_isoc_dying && sc->sc_isoc_enabled &&
+	    sc->sc_isoc_count != 0)
+		usb_proc_explore_msignal(sc->sc_udev,
+		    &sc->sc_isoc_config_msg[0], &sc->sc_isoc_config_msg[1]);
+	usb_proc_explore_unlock(sc->sc_udev);
+}
+
+/*
+ * Changing alternate settings changes USB configuration and must run on the
+ * USB explore process, like uaudio's configuration callback. It is also the
+ * sole owner of the interface 1 transfer pointers between attach and detach.
+ * The paired messages coalesce state changes and write kicks.
+ */
+static void
+ubt_isoc_configure(struct usb_proc_msg *pm)
+{
+	struct ubt_softc *sc = ((struct ubt_isoc_config_msg *)pm)->sc;
+	usb_error_t error;
+	bool enable, fallback;
+	struct usb_config voice_config[UBT_N_TRANSFER - UBT_IF_1_ISOC_DT_RD1];
+	uint8_t alt_index, setting;
+	unsigned int count, width;
+	uint16_t voice;
+	int i;
+
+	if (sc->sc_isoc_dying)
+		return;
+	enable = sc->sc_isoc_enabled && sc->sc_isoc_count != 0;
+	alt_index = ubt_isoc_select(sc, &setting, &fallback);
+	enable = enable && alt_index != sc->sc_isoc_alt_index[0];
+	if (enable == sc->sc_isoc_active) {
+		if (!enable)
+			return;
+		/* Never cancel credited packets while any SCO link survives. */
+		if (alt_index != sc->sc_isoc_alt && !sc->sc_isoc_warned) {
+			UBT_ALERT(sc, "SCO requirement changed: keeping USB "
+			    "alternate %u; close all SCO links before selecting %u "
+			    "(additional links may exceed reserved bandwidth)\n",
+			    sc->sc_isoc_alt_setting, setting);
+			sc->sc_isoc_warned = true;
+		}
+		usb_proc_explore_unlock(sc->sc_udev);
+		goto start_write;
+	}
+	count = sc->sc_isoc_count;
+	voice = sc->sc_isoc_voice;
+	width = sc->sc_isoc_voice_valid && !sc->sc_isoc_voice_override ?
+	    ((voice & 0x0020) ? 16 : 8) : 0;
+	usb_proc_explore_unlock(sc->sc_udev);
+
+	if (enable) {
+		error = usbd_set_alt_interface_index(sc->sc_udev,
+		    sc->sc_iface_index[1], alt_index);
+		if (error != USB_ERR_NORMAL_COMPLETION) {
+			UBT_ALERT(sc, "could not select voice alternate setting: %s\n",
+			    usbd_errstr(error));
+			goto stop;
+		}
+		memcpy(voice_config, &ubt_config[UBT_IF_1_ISOC_DT_RD1],
+		    sizeof(voice_config));
+		/* mSBC has one 7.5 ms frame per 60-byte HCI packet. Service USB
+		 * every millisecond as in the validated transport; batching 32 ms
+		 * would delay receive-paced TX past several eSCO intervals. */
+		if (setting == 6 && count == 1 && !fallback)
+			for (i = 0; i < nitems(voice_config); i++)
+				voice_config[i].frames = 1;
+		error = usbd_transfer_setup(sc->sc_udev, sc->sc_iface_index,
+		    &sc->sc_xfer[UBT_IF_1_ISOC_DT_RD1],
+		    voice_config,
+		    UBT_N_TRANSFER - UBT_IF_1_ISOC_DT_RD1, sc, &sc->sc_if_mtx);
+		if (error != USB_ERR_NORMAL_COMPLETION) {
+			UBT_ALERT(sc, "could not allocate voice transfers: %s\n",
+			    usbd_errstr(error));
+			goto stop;
+		}
+
+		/* A disconnect may have arrived while USB setup slept. */
+		usb_proc_explore_lock(sc->sc_udev);
+		enable = !sc->sc_isoc_dying && sc->sc_isoc_count != 0;
+		usb_proc_explore_unlock(sc->sc_udev);
+		if (!enable)
+			goto stop;
+		mtx_lock(&sc->sc_if_mtx);
+		sc->sc_isoc_in_bytes = 0;
+		for (i = UBT_IF_1_ISOC_DT_RD1; i < UBT_IF_1_ISOC_DT_WR1; i++)
+			ubt_xfer_start(sc, i);
+		mtx_unlock(&sc->sc_if_mtx);
+		sc->sc_isoc_active = true;
+		sc->sc_isoc_alt = alt_index;
+		sc->sc_isoc_alt_setting = setting;
+		device_printf(sc->sc_dev, "SCO USB alternate %u (index %u), "
+		    "%u link(s), voice 0x%04x, PCM width %u (0=unknown), "
+		    "fallback=%u\n", setting, alt_index, count, voice, width,
+		    fallback);
+		goto start_write;
+	}
+stop:
+	usbd_transfer_unsetup(&sc->sc_xfer[UBT_IF_1_ISOC_DT_RD1],
+	    UBT_N_TRANSFER - UBT_IF_1_ISOC_DT_RD1);
+	mtx_lock(&sc->sc_if_mtx);
+	sc->sc_isoc_in_bytes = 0;
+	UBT_NG_LOCK(sc);
+	NG_BT_MBUFQ_DRAIN(&sc->sc_scoq);
+	UBT_NG_UNLOCK(sc);
+	mtx_unlock(&sc->sc_if_mtx);
+	sc->sc_isoc_active = false;
+	sc->sc_isoc_warned = false;
+	error = usbd_set_alt_interface_index(sc->sc_udev,
+	    sc->sc_iface_index[1], sc->sc_isoc_alt_index[0]);
+	if (error != USB_ERR_NORMAL_COMPLETION)
+		UBT_ALERT(sc, "could not restore idle alternate setting: %s\n",
+		    usbd_errstr(error));
+	goto done;
+start_write:
+	/* Empty OUT transfers stop until this path is kicked by a new packet. */
+	mtx_lock(&sc->sc_if_mtx);
+	ubt_xfer_start(sc, UBT_IF_1_ISOC_DT_WR1);
+	ubt_xfer_start(sc, UBT_IF_1_ISOC_DT_WR2);
+	mtx_unlock(&sc->sc_if_mtx);
+done:
+	usb_proc_explore_lock(sc->sc_udev);
+}
+
+/*
  * Called when incoming isoc transfer (SCO packet) has completed, i.e.
  * SCO packet was received from the device.
  * USB context.
@@ -1280,10 +1728,11 @@ read_next:
 		break;
 
 	default: /* Error */
-                if (error != USB_ERR_CANCELLED) {
-                        UBT_STAT_IERROR(sc);
-                        goto read_next;
-                }
+		if (error != USB_ERR_CANCELLED) {
+			sc->sc_isoc_in_bytes = 0;
+			UBT_STAT_IERROR(sc);
+			goto read_next;
+		}
 
 		/* transfer cancelled */
 		break;
@@ -1299,78 +1748,76 @@ read_next:
 static int
 ubt_isoc_read_one_frame(struct usb_xfer *xfer, int frame_no)
 {
-	struct ubt_softc	*sc = usbd_xfer_softc(xfer);
+	struct ubt_softc		*sc = usbd_xfer_softc(xfer);
 	struct usb_page_cache	*pc;
+	ng_hci_scodata_pkt_t	*hdr;
 	struct mbuf		*m;
-	int			len, want, got, total;
+	unsigned int		got, want, len, offset;
+	int			total;
 
-	/* Get existing SCO reassembly buffer */
+	mtx_assert(&sc->sc_if_mtx, MA_OWNED);
 	pc = usbd_xfer_get_frame(xfer, 0);
-	m = sc->sc_isoc_in_buffer;
 	total = usbd_xfer_frame_len(xfer, frame_no);
-
-	/* While we have data in the frame */
-	while (total > 0) {
-		if (m == NULL) {
-			/* Start new reassembly buffer */
-			MGETHDR(m, M_NOWAIT, MT_DATA);
-			if (m == NULL) {
-				UBT_STAT_IERROR(sc);
-				return (-1);	/* XXX out of sync! */
-			}
-
-			if (!(MCLGET(m, M_NOWAIT))) {
-				UBT_STAT_IERROR(sc);
-				NG_FREE_M(m);
-				return (-1);	/* XXX out of sync! */
-			}
-
-			/* Expect SCO header */
-			*mtod(m, uint8_t *) = NG_HCI_SCO_DATA_PKT;
-			m->m_pkthdr.len = m->m_len = got = 1;
-			want = sizeof(ng_hci_scodata_pkt_t);
-		} else {
-			/*
-			 * Check if we have SCO header and if so 
-			 * adjust amount of data we want
-			 */
-			got = m->m_pkthdr.len;
-			want = sizeof(ng_hci_scodata_pkt_t);
-
-			if (got >= want)
-				want += mtod(m, ng_hci_scodata_pkt_t *)->length;
-		}
-
-		/* Append frame data to the SCO reassembly buffer */
-		len = total;
-		if (got + len > want)
-			len = want - got;
-
-		usbd_copy_out(pc, frame_no * usbd_xfer_max_framelen(xfer),
-			mtod(m, uint8_t *) + m->m_pkthdr.len, len);
-
-		m->m_pkthdr.len += len;
-		m->m_len += len;
-		total -= len;
-
-		/* Check if we got everything we wanted, if not - continue */
-		if (got != want)
-			continue;
-
-		/* If we got here then we got complete SCO frame */
-		UBT_INFO(sc, "got complete SCO data frame, pktlen=%d, " \
-			"length=%d\n", m->m_pkthdr.len,
-			mtod(m, ng_hci_scodata_pkt_t *)->length);
-
-		UBT_STAT_PCKTS_RECV(sc);
-		UBT_STAT_BYTES_RECV(sc, m->m_pkthdr.len);
-
-		ubt_fwd_mbuf_up(sc, &m);
-		/* m == NULL at this point */
+	offset = frame_no * usbd_xfer_max_framelen(xfer);
+	if (total < 0 || total > usbd_xfer_max_framelen(xfer)) {
+		sc->sc_isoc_in_bytes = 0;
+		UBT_STAT_IERROR(sc);
+		return (-1);
 	}
 
-	/* Put SCO reassembly buffer back */
-	sc->sc_isoc_in_buffer = m;
+	/*
+	 * Keep partial packets independently of mbuf allocation. If allocation
+	 * fails, drop only that complete packet and retain stream framing.
+	 * Both receive transfers use sc_if_mtx to serialize this state.
+	 */
+	hdr = (ng_hci_scodata_pkt_t *)sc->sc_isoc_in_buffer;
+	while (total > 0) {
+		got = sc->sc_isoc_in_bytes;
+		if (got == 0) {
+			hdr->type = NG_HCI_SCO_DATA_PKT;
+			got = 1;
+		}
+		want = sizeof(*hdr);
+		if (got >= want)
+			want += hdr->length;
+		if (got > want || want > sizeof(sc->sc_isoc_in_buffer)) {
+			sc->sc_isoc_in_bytes = 0;
+			UBT_STAT_IERROR(sc);
+			return (-1);
+		}
+
+		len = min((unsigned int)total, want - got);
+		usbd_copy_out(pc, offset, sc->sc_isoc_in_buffer + got, len);
+		got += len;
+		offset += len;
+		total -= len;
+		sc->sc_isoc_in_bytes = got;
+
+		/* A newly completed header determines the full packet length. */
+		if (got < sizeof(*hdr) || got < sizeof(*hdr) + hdr->length)
+			continue;
+
+		/* Release the reassembly state before forwarding the packet. */
+		sc->sc_isoc_in_bytes = 0;
+		MGETHDR(m, M_NOWAIT, MT_DATA);
+		if (m == NULL) {
+			UBT_STAT_IERROR(sc);
+			continue;
+		}
+		if (!(MCLGET(m, M_NOWAIT))) {
+			UBT_STAT_IERROR(sc);
+			NG_FREE_M(m);
+			continue;
+		}
+		memcpy(mtod(m, uint8_t *), sc->sc_isoc_in_buffer, got);
+		m->m_pkthdr.len = m->m_len = got;
+
+		UBT_INFO(sc, "got complete SCO data frame, pktlen=%d, "
+		    "length=%d\n", m->m_pkthdr.len, hdr->length);
+		UBT_STAT_PCKTS_RECV(sc);
+		UBT_STAT_BYTES_RECV(sc, m->m_pkthdr.len);
+		ubt_fwd_mbuf_up(sc, &m);
+	}
 
 	return (0);
 } /* ubt_isoc_read_one_frame */
@@ -1388,9 +1835,9 @@ ubt_isoc_write_callback(struct usb_xfer *xfer, usb_error_t error)
 	struct usb_page_cache	*pc;
 	struct mbuf		*m;
 	int			n, space, offset;
-	int			actlen, nframes;
+	int			actlen, nframes, max_frame;
 
-	usbd_xfer_status(xfer, &actlen, NULL, NULL, &nframes);
+	usbd_xfer_status(xfer, &actlen, NULL, NULL, NULL);
 	pc = usbd_xfer_get_frame(xfer, 0);
 
 	switch (USB_GET_STATE(xfer)) {
@@ -1403,7 +1850,8 @@ ubt_isoc_write_callback(struct usb_xfer *xfer, usb_error_t error)
 	case USB_ST_SETUP:
 send_next:
 		offset = 0;
-		space = usbd_xfer_max_framelen(xfer) * nframes;
+		max_frame = usbd_xfer_max_framelen(xfer);
+		space = max_frame * usbd_xfer_max_frames(xfer);
 		m = NULL;
 
 		while (space > 0) {
@@ -1437,18 +1885,19 @@ send_next:
 		}
 
 		/*
-		 * Calculate sizes for isoc frames.
-		 * Note that offset could be 0 at this point (i.e. we have
-		 * nothing to send). That is fine, as we have isoc. transfers
-		 * going in both directions all the time. In this case it
-		 * would be just empty isoc. transfer.
+		 * Do not queue empty millisecond slots behind the audio.  They
+		 * delay later packets and controller credit replenishment even
+		 * though no USB payload remains.  Enqueue kicks restart idle OUTs.
 		 */
-
+		if (offset == 0)
+			break;
+		nframes = howmany(offset, max_frame);
 		for (n = 0; n < nframes; n ++) {
 			usbd_xfer_set_frame_len(xfer, n,
-			    min(offset, usbd_xfer_max_framelen(xfer)));
+			    min(offset, max_frame));
 			offset -= usbd_xfer_frame_len(xfer, n);
 		}
+		usbd_xfer_set_frames(xfer, nframes);
 
 		usbd_transfer_submit(xfer);
 		break;
@@ -1580,16 +2029,18 @@ ubt_task(void *context, int pending)
 	UBT_NG_UNLOCK(sc);
 
 	/*
-	 * Stop all USB transfers synchronously.
-	 * Stop interface #0 and #1 transfers at the same time and in the
-	 * same loop. usbd_transfer_drain() will do appropriate locking.
+	 * Drain interface 0 synchronously and ask the USB explore process to
+	 * stop voice transfers. Only that process accesses interface 1 transfer
+	 * pointers while attached, so setup/unsetup cannot race this task.
 	 */
 
-	if (task_flags & UBT_FLAG_T_STOP_ALL)
-		for (i = 0; i < UBT_N_TRANSFER; i ++)
+	if (task_flags & UBT_FLAG_T_STOP_ALL) {
+		for (i = 0; i < UBT_IF_1_ISOC_DT_RD1; i++)
 			usbd_transfer_drain(sc->sc_xfer[i]);
+		ubt_isoc_reset(sc);
+	}
 
-	/* Start incoming interrupt and bulk, and all isoc. USB transfers */
+	/* Start incoming interrupt and bulk USB transfers. */
 	if (task_flags & UBT_FLAG_T_START_ALL) {
 		/*
 		 * Interface #0
@@ -1599,18 +2050,6 @@ ubt_task(void *context, int pending)
 
 		ubt_xfer_start(sc, UBT_IF_0_INTR_DT_RD);
 		ubt_xfer_start(sc, UBT_IF_0_BULK_DT_RD);
-
-		/*
-		 * Interface #1
-		 * Start both read and write isoc. transfers by default.
-		 * Get them going all the time even if we have nothing
-		 * to send to avoid any delays.
-		 */
-
-		ubt_xfer_start(sc, UBT_IF_1_ISOC_DT_RD1);
-		ubt_xfer_start(sc, UBT_IF_1_ISOC_DT_RD2);
-		ubt_xfer_start(sc, UBT_IF_1_ISOC_DT_WR1);
-		ubt_xfer_start(sc, UBT_IF_1_ISOC_DT_WR2);
 
 		mtx_unlock(&sc->sc_if_mtx);
 	}
@@ -1628,6 +2067,10 @@ ubt_task(void *context, int pending)
 		ubt_xfer_start(sc, UBT_IF_0_BULK_DT_WR);
 		mtx_unlock(&sc->sc_if_mtx);
 	}
+
+	/* Only the explore callback may access interface 1 transfer pointers. */
+	if (task_flags & UBT_FLAG_T_START_SCO)
+		ubt_isoc_kick(sc);
 } /* ubt_task */
 
 /****************************************************************************
@@ -1975,7 +2418,7 @@ ng_ubt_rcvdata(hook_p hook, item_p item)
 
 	case NG_HCI_SCO_DATA_PKT:
 		q = &sc->sc_scoq;
-		action = 0;
+		action = UBT_FLAG_T_START_SCO;
 		break;
 
 	default:

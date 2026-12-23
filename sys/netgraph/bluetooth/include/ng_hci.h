@@ -114,6 +114,8 @@
 #define NG_HCI_LMP_FLOW_CONTROL_LAG0		0x10
 #define NG_HCI_LMP_FLOW_CONTROL_LAG1		0x20
 #define NG_HCI_LMP_FLOW_CONTROL_LAG2		0x40
+/* ------------------- byte 3 --------------------*/
+#define NG_HCI_LMP_EXT_SCO_LINK			0x80
 /* ------------------- byte 6 --------------------*/
 #define	NG_HCI_LMP_SECURE_SIMPLE_PAIRING	0x08
 
@@ -123,6 +125,10 @@
 #define NG_HCI_LINK_LE_PUBLIC			0x02 /* LE Public*/
 #define NG_HCI_LINK_LE_RANDOM			0x03 /* LE Random*/
 /* 0x02 - 0xFF - reserved for future use */
+
+/* Private upper-layer request only; connection bookkeeping remains SCO.
+ * In particular, wire eSCO type 2 must never alias an LE-public connection. */
+#define NG_HCI_LINK_SCO_MSBC                     0x0100
 
 /* Packet types */
 				/* 0x0001 - 0x0004 - reserved for future use */
@@ -747,6 +753,31 @@ typedef struct {
 	u_int16_t	pkt_type;   /* packet type */
 } __attribute__ ((packed)) ng_hci_add_sco_con_cp;
 /* No return parameter(s) */
+
+/* Setup Synchronous Connection uses different packet bits from Add SCO. */
+#define NG_HCI_SYNC_PKT_HV1			0x0001
+#define NG_HCI_SYNC_PKT_HV2			0x0002
+#define NG_HCI_SYNC_PKT_HV3			0x0004
+#define NG_HCI_SYNC_PKT_NO_EDR			0x03c0
+#define NG_HCI_VOICE_CVSD_16BIT			0x0060
+#define NG_HCI_AIR_MODE_CVSD			0x02
+
+#define NG_HCI_OCF_SETUP_SYNC_CON			0x0028
+typedef struct {
+	u_int16_t	con_handle;
+	u_int32_t	tx_bandwidth;
+	u_int32_t	rx_bandwidth;
+	u_int16_t	max_latency;
+	u_int16_t	voice_setting;
+	u_int8_t	retransmission_effort;
+	u_int16_t	pkt_type;
+} __attribute__ ((packed)) ng_hci_setup_sync_con_cp;
+
+#define NG_HCI_OCF_REJECT_SYNC_CON		0x002a
+typedef struct {
+	bdaddr_t	bdaddr;
+	u_int8_t	reason;
+} __attribute__ ((packed)) ng_hci_reject_sync_con_cp;
 
 #define NG_HCI_OCF_ACCEPT_CON			0x0009
 typedef struct {
@@ -1893,6 +1924,19 @@ typedef struct {
 	u_int8_t	link_type;       /* Link type */
 	u_int8_t	encryption_mode; /* Encryption mode */
 } __attribute__ ((packed)) ng_hci_con_compl_ep;
+
+#define NG_HCI_EVENT_SYNC_CON_COMPL		0x2c
+typedef struct {
+	u_int8_t	status;
+	u_int16_t	con_handle;
+	bdaddr_t	bdaddr;
+	u_int8_t	link_type; /* wire SCO=0, eSCO=2; not LE address type */
+	u_int8_t	tx_interval;
+	u_int8_t	retransmission_window;
+	u_int16_t	rx_pkt_length;
+	u_int16_t	tx_pkt_length;
+	u_int8_t	air_mode;
+} __attribute__ ((packed)) ng_hci_sync_con_compl_ep;
 
 #define NG_HCI_EVENT_CON_REQ			0x04
 typedef struct {

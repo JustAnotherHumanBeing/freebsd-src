@@ -216,6 +216,10 @@ struct sockaddr_sco {
 
 #define SO_SCO_MTU	1		/* get sockets mtu */
 #define SO_SCO_CONNINFO	2		/* get HCI connection handle */
+#define SO_SCO_CODEC	3		/* int: CVSD=1, mSBC/T2=2; before connect */
+#define SO_SCO_PKT_STATUS 4		/* int receive cmsg for mSBC sockets */
+#define SCO_CODEC_CVSD	1
+#define SCO_CODEC_MSBC	2
 
 /*
  * XXX FIXME: probably does not belong here

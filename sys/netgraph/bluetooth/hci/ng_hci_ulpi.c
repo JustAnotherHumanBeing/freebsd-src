@@ -48,6 +48,7 @@
 #include <netgraph/bluetooth/hci/ng_hci_evnt.h>
 #include <netgraph/bluetooth/hci/ng_hci_ulpi.h>
 #include <netgraph/bluetooth/hci/ng_hci_misc.h>
+#include <netgraph/bluetooth/hci/ng_hci_sync.h>
 
 /******************************************************************************
  ******************************************************************************
@@ -93,6 +94,7 @@ ng_hci_lp_con_req(ng_hci_unit_p unit, item_p item, hook_p hook)
 	case NG_HCI_LINK_ACL:
 		return (ng_hci_lp_acl_con_req(unit, item, hook));
 	case NG_HCI_LINK_SCO:
+	case NG_HCI_LINK_SCO_MSBC:
 		if (hook != unit->sco ) {
 			NG_HCI_WARN(
 				"%s: %s - LP_ConnectReq for SCO connection came from wrong hook=%p\n",
@@ -323,14 +325,49 @@ ng_hci_lp_sco_con_req(ng_hci_unit_p unit, item_p item, hook_p hook)
 {
 	struct sco_con_req {
 		ng_hci_cmd_pkt_t	 hdr;
-		ng_hci_add_sco_con_cp	 cp;
+		union {
+			ng_hci_add_sco_con_cp legacy;
+			ng_hci_setup_sync_con_cp sync;
+		} __attribute__ ((packed)) cp;
 	} __attribute__ ((packed))	*req = NULL;
 	ng_hci_lp_con_req_ep		*ep = NULL;
 	ng_hci_unit_con_p		 acl_con = NULL, sco_con = NULL;
 	struct mbuf			*m = NULL;
-	int				 error = 0;
+	u_int16_t			 packet_type;
+	int				 error = 0, use_sync, msbc;
 
 	ep = (ng_hci_lp_con_req_ep *)(NGI_MSG(item)->data);
+
+	msbc = ep->link_type == NG_HCI_LINK_SCO_MSBC;
+	/* The USB mSBC format is validated for one synchronous connection.
+	 * Reject mixed/parallel voice sessions before changing USB bandwidth. */
+	LIST_FOREACH(sco_con, &unit->con_list, next) {
+		if (sco_con->link_type == NG_HCI_LINK_SCO &&
+		    (msbc || (sco_con->flags & NG_HCI_CON_MSBC))) {
+			error = EBUSY;
+			goto out;
+		}
+	}
+	use_sync = ng_hci_sco_use_sync(unit->commands, unit->commands_valid,
+	    unit->features);
+	if (use_sync < 0) {
+		error = EOPNOTSUPP;
+		goto out;
+	}
+	if (msbc && (use_sync != 1 || !unit->sco_flow_control ||
+	    !(unit->features[2] & NG_HCI_LMP_TRANSPARENT_SCO) ||
+	    !(unit->features[3] & NG_HCI_LMP_EXT_SCO_LINK) ||
+	    !(unit->features[5] & 0x20) || unit->buffer.sco_size < 60)) {
+		error = EOPNOTSUPP;
+		goto out;
+	}
+	/* The SCO socket transmit queue requires controller credit events. */
+	if (!msbc && use_sync && (!unit->sco_flow_control ||
+	    !(unit->features[1] & NG_HCI_LMP_SCO_LINK) ||
+	    !(unit->features[2] & NG_HCI_LMP_CVSD))) {
+		error = EOPNOTSUPP;
+		goto out;
+	}
 
 	/*
 	 * SCO connection without ACL link
@@ -393,6 +430,10 @@ ng_hci_lp_sco_con_req(ng_hci_unit_p unit, item_p item, hook_p hook)
 			break;
 
 	if (sco_con != NULL) {
+		if (!!(sco_con->flags & NG_HCI_CON_MSBC) != msbc) {
+			error = EBUSY;
+			goto out;
+		}
 		switch (sco_con->state) {
 		case NG_HCI_CON_W4_LP_CON_RSP: /* XXX */
 			error = EALREADY;
@@ -437,28 +478,38 @@ ng_hci_lp_sco_con_req(ng_hci_unit_p unit, item_p item, hook_p hook)
 		goto out;
 	}
 
-	m->m_pkthdr.len = m->m_len = sizeof(*req);
+	packet_type = NG_HCI_PKT_HV1;
+	if (unit->features[1] & NG_HCI_LMP_HV2_PKT)
+		packet_type |= NG_HCI_PKT_HV2;
+	if (unit->features[1] & NG_HCI_LMP_HV3_PKT)
+		packet_type |= NG_HCI_PKT_HV3;
+	packet_type &= unit->packet_mask;
+	if ((packet_type & (NG_HCI_PKT_HV1 | NG_HCI_PKT_HV2 |
+	    NG_HCI_PKT_HV3)) == 0)
+		packet_type = NG_HCI_PKT_HV1;
+
 	req = mtod(m, struct sco_con_req *);
 	req->hdr.type = NG_HCI_CMD_PKT;
-	req->hdr.length = sizeof(req->cp);
-	req->hdr.opcode = htole16(NG_HCI_OPCODE(NG_HCI_OGF_LINK_CONTROL,
-					NG_HCI_OCF_ADD_SCO_CON));
-
-	req->cp.con_handle = htole16(acl_con->con_handle);
-
-	req->cp.pkt_type = NG_HCI_PKT_HV1;
-	if (unit->features[1] & NG_HCI_LMP_HV2_PKT)
-		req->cp.pkt_type |= NG_HCI_PKT_HV2;
-	if (unit->features[1] & NG_HCI_LMP_HV3_PKT)
-		req->cp.pkt_type |= NG_HCI_PKT_HV3;
-
-	req->cp.pkt_type &= unit->packet_mask;
-	if ((req->cp.pkt_type & (NG_HCI_PKT_HV1|
-				 NG_HCI_PKT_HV2|
-				 NG_HCI_PKT_HV3)) == 0)
-		req->cp.pkt_type = NG_HCI_PKT_HV1;
-
-	req->cp.pkt_type = htole16(req->cp.pkt_type);
+	if (use_sync) {
+		req->hdr.length = sizeof(req->cp.sync);
+		req->hdr.opcode = htole16(NG_HCI_OPCODE(
+		    NG_HCI_OGF_LINK_CONTROL, NG_HCI_OCF_SETUP_SYNC_CON));
+		if (msbc) {
+			ng_hci_msbc_sync_params(&req->cp.sync, acl_con->con_handle);
+			sco_con->flags |= NG_HCI_CON_MSBC;
+		} else
+			ng_hci_sco_sync_params(&req->cp.sync, acl_con->con_handle,
+			    packet_type);
+		sco_con->flags |= NG_HCI_CON_SYNC_SETUP;
+		sco_con->sync_acl_handle = acl_con->con_handle;
+	} else {
+		req->hdr.length = sizeof(req->cp.legacy);
+		req->hdr.opcode = htole16(NG_HCI_OPCODE(
+		    NG_HCI_OGF_LINK_CONTROL, NG_HCI_OCF_ADD_SCO_CON));
+		req->cp.legacy.con_handle = htole16(acl_con->con_handle);
+		req->cp.legacy.pkt_type = htole16(packet_type);
+	}
+	m->m_pkthdr.len = m->m_len = sizeof(req->hdr) + req->hdr.length;
 
 	/* 
 	 * Adust connection state
@@ -757,7 +808,7 @@ ng_hci_lp_con_cfm(ng_hci_unit_con_p con, int status)
 	ng_hci_unit_p		 unit = con->unit;
 	struct ng_mesg		*msg = NULL;
 	ng_hci_lp_con_cfm_ep	*ep = NULL;
-	int			 error;
+	int			 error = ENOTCONN;
 
 	/*
 	 * Check who wants to be notified. For ACL links both ACL and SCO
@@ -803,16 +854,19 @@ ng_hci_lp_con_cfm(ng_hci_unit_con_p con, int status)
 
 				NG_SEND_MSG_HOOK(error, unit->node, msg,
 					unit->sco, 0);
-			}
-		} else
+			} else
+				error = ENOMEM;
+		} else {
+			error = ENOTCONN;
 			NG_HCI_INFO(
 "%s: %s - SCO hook not valid, hook=%p\n",
-				__func__, NG_NODE_NAME(unit->node), unit->acl);
+				__func__, NG_NODE_NAME(unit->node), unit->sco);
+		}
 
 		con->flags &= ~NG_HCI_CON_NOTIFY_SCO;
 	}
 
-	return (0);
+	return ((con->link_type == NG_HCI_LINK_SCO) ? error : 0);
 } /* ng_hci_lp_con_cfm */
 
 int

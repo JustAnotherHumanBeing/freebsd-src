@@ -586,8 +586,6 @@ process_hc_baseband_params(ng_hci_unit_p unit, u_int16_t ocf,
 	case NG_HCI_OCF_WRITE_NUM_BROADCAST_RETRANS:
 	case NG_HCI_OCF_READ_HOLD_MODE_ACTIVITY:
 	case NG_HCI_OCF_WRITE_HOLD_MODE_ACTIVITY:
-	case NG_HCI_OCF_READ_SCO_FLOW_CONTROL:
-	case NG_HCI_OCF_WRITE_SCO_FLOW_CONTROL:
 	case NG_HCI_OCF_H2HC_FLOW_CONTROL: /* XXX Not supported this time */
 	case NG_HCI_OCF_HOST_BUFFER_SIZE:
 	case NG_HCI_OCF_READ_IAC_LAP:
@@ -619,6 +617,24 @@ process_hc_baseband_params(ng_hci_unit_p unit, u_int16_t ocf,
 	case NG_HCI_OCF_WRITE_LE_HOST_SUPPORTED:
 	case NG_HCI_OCF_WRITE_SECURE_CONNECTIONS_HOST_SUPPORT:
 		/* These do not need post processing */
+		break;
+
+	case NG_HCI_OCF_READ_SCO_FLOW_CONTROL:
+		if (mrp->m_pkthdr.len != sizeof(ng_hci_read_sco_flow_control_rp)) {
+			error = EMSGSIZE;
+			break;
+		}
+		m_copydata(mrp, sizeof(u_int8_t), sizeof(unit->sco_flow_control),
+		    (caddr_t)&unit->sco_flow_control);
+		break;
+
+	case NG_HCI_OCF_WRITE_SCO_FLOW_CONTROL:
+		if (mcp->m_pkthdr.len != sizeof(ng_hci_write_sco_flow_control_cp)) {
+			error = EMSGSIZE;
+			break;
+		}
+		m_copydata(mcp, 0, sizeof(unit->sco_flow_control),
+		    (caddr_t)&unit->sco_flow_control);
 		break;
 
 	case NG_HCI_OCF_RESET: {
@@ -655,6 +671,8 @@ process_hc_baseband_params(ng_hci_unit_p unit, u_int16_t ocf,
 		NG_HCI_BUFF_SCO_FREE(unit->buffer, size);
 
 		unit->state &= ~NG_HCI_UNIT_INITED;
+		unit->commands_valid = 0;
+		unit->sco_flow_control = 0;
 		} break;
 
 	default:
@@ -681,6 +699,16 @@ process_info_params(ng_hci_unit_p unit, u_int16_t ocf, struct mbuf *mcp,
 	switch (ocf) {
 	case NG_HCI_OCF_READ_LOCAL_VER:
 	case NG_HCI_OCF_READ_COUNTRY_CODE:
+		break;
+
+	case NG_HCI_OCF_READ_LOCAL_COMMANDS:
+		if (mrp->m_pkthdr.len != sizeof(ng_hci_read_local_commands_rp)) {
+			error = EMSGSIZE;
+			break;
+		}
+		m_copydata(mrp, sizeof(u_int8_t), sizeof(unit->commands),
+		    (caddr_t)unit->commands);
+		unit->commands_valid = 1;
 		break;
 
 	case NG_HCI_OCF_READ_LOCAL_FEATURES:
@@ -939,12 +967,15 @@ static int
 process_link_control_status(ng_hci_unit_p unit, ng_hci_command_status_ep *ep,
 		struct mbuf *mcp)
 {
+	ng_hci_unit_con_p con;
+	u_int16_t handle;
 	int	error = 0;
 
 	switch (NG_HCI_OCF(ep->opcode)) {
 	case NG_HCI_OCF_INQUIRY:
 	case NG_HCI_OCF_DISCON:		/* XXX */
 	case NG_HCI_OCF_REJECT_CON:	/* XXX */
+	case NG_HCI_OCF_REJECT_SYNC_CON:
 	case NG_HCI_OCF_CHANGE_CON_PKT_TYPE:
 	case NG_HCI_OCF_AUTH_REQ:
 	case NG_HCI_OCF_SET_CON_ENCRYPTION:
@@ -961,6 +992,27 @@ process_link_control_status(ng_hci_unit_p unit, ng_hci_command_status_ep *ep,
 		break;
 
 	case NG_HCI_OCF_ADD_SCO_CON:
+		break;
+
+	case NG_HCI_OCF_SETUP_SYNC_CON:
+		if (mcp->m_pkthdr.len != sizeof(ng_hci_setup_sync_con_cp)) {
+			error = EMSGSIZE;
+			break;
+		}
+		if (ep->status == 0)
+			break;
+		m_copydata(mcp, 0, sizeof(handle), (caddr_t)&handle);
+		handle = le16toh(handle);
+		LIST_FOREACH(con, &unit->con_list, next)
+			if (con->link_type == NG_HCI_LINK_SCO &&
+			    (con->flags & NG_HCI_CON_SYNC_SETUP) &&
+			    con->state == NG_HCI_CON_W4_CONN_COMPLETE &&
+			    con->sync_acl_handle == handle)
+				break;
+		if (con != NULL && ng_hci_con_untimeout(con) == 0) {
+			ng_hci_lp_con_cfm(con, ep->status);
+			ng_hci_free_con(con);
+		}
 		break;
 
 	case NG_HCI_OCF_ACCEPT_CON:

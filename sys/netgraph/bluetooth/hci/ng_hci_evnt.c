@@ -61,6 +61,7 @@
 
 static int inquiry_result             (ng_hci_unit_p, struct mbuf *);
 static int con_compl                  (ng_hci_unit_p, struct mbuf *);
+static int sync_con_compl             (ng_hci_unit_p, struct mbuf *);
 static int con_req                    (ng_hci_unit_p, struct mbuf *);
 static int discon_compl               (ng_hci_unit_p, struct mbuf *);
 static int encryption_change          (ng_hci_unit_p, struct mbuf *);
@@ -135,6 +136,10 @@ ng_hci_process_event(ng_hci_unit_p unit, struct mbuf *event)
 
 	case NG_HCI_EVENT_CON_COMPL:
 		error = con_compl(unit, event);
+		break;
+
+	case NG_HCI_EVENT_SYNC_CON_COMPL:
+		error = sync_con_compl(unit, event);
 		break;
 
 	case NG_HCI_EVENT_CON_REQ:
@@ -798,6 +803,109 @@ out:
 	return (error);
 } /* con_compl */
 
+/* Disconnect a successful synchronous setup which has no usable owner. */
+static int
+sync_con_disconnect(ng_hci_unit_p unit, u_int16_t handle)
+{
+	struct {
+		ng_hci_cmd_pkt_t hdr;
+		ng_hci_discon_cp cp;
+	} __attribute__ ((packed)) *req;
+	struct mbuf *m;
+
+	if (handle > 0x0eff || NG_BT_MBUFQ_FULL(&unit->cmdq))
+		return (EINVAL);
+	MGETHDR(m, M_NOWAIT, MT_DATA);
+	if (m == NULL)
+		return (ENOBUFS);
+	m->m_pkthdr.len = m->m_len = sizeof(*req);
+	req = mtod(m, void *);
+	req->hdr.type = NG_HCI_CMD_PKT;
+	req->hdr.opcode = htole16(NG_HCI_OPCODE(NG_HCI_OGF_LINK_CONTROL,
+	    NG_HCI_OCF_DISCON));
+	req->hdr.length = sizeof(req->cp);
+	req->cp.con_handle = htole16(handle);
+	req->cp.reason = 0x13; /* User Ended Connection */
+	NG_BT_MBUFQ_ENQUEUE(&unit->cmdq, m);
+	if (!(unit->state & NG_HCI_UNIT_COMMAND_PENDING))
+		return (ng_hci_send_command(unit));
+	return (0);
+}
+
+/* Complete the CVSD/HV-only form of Setup Synchronous Connection. */
+static int
+sync_con_compl(ng_hci_unit_p unit, struct mbuf *event)
+{
+	ng_hci_sync_con_compl_ep *ep;
+	ng_hci_unit_con_p con, existing;
+	u_int16_t handle;
+	u_int8_t status;
+	int error = 0;
+
+	if (event->m_pkthdr.len != sizeof(*ep)) {
+		NG_FREE_M(event);
+		return (EMSGSIZE);
+	}
+	NG_HCI_M_PULLUP(event, sizeof(*ep));
+	if (event == NULL)
+		return (ENOBUFS);
+	ep = mtod(event, ng_hci_sync_con_compl_ep *);
+	handle = le16toh(ep->con_handle);
+	status = ep->status;
+
+	LIST_FOREACH(con, &unit->con_list, next)
+		if (con->link_type == NG_HCI_LINK_SCO &&
+		    (con->flags & NG_HCI_CON_SYNC_SETUP) &&
+		    con->state == NG_HCI_CON_W4_CONN_COMPLETE &&
+		    bcmp(&con->bdaddr, &ep->bdaddr, sizeof(ep->bdaddr)) == 0)
+			break;
+
+	/* Never turn a late event into an unowned connection descriptor. */
+	if (con == NULL) {
+		if (status == 0) {
+			existing = ng_hci_con_by_handle(unit, handle);
+			if (existing == NULL)
+				error = sync_con_disconnect(unit, handle);
+			/* An already-owned handle can be a duplicate completion. */
+		}
+		goto out;
+	}
+	if ((error = ng_hci_con_untimeout(con)) != 0) {
+		/* Its queued timeout still owns the temporary handle. */
+		if (status == 0 && ng_hci_con_by_handle(unit, handle) == NULL)
+			sync_con_disconnect(unit, handle);
+		goto out;
+	}
+
+	if (status == 0 && (((con->flags & NG_HCI_CON_MSBC) ?
+	    (ep->link_type != 2 || ep->air_mode != 3 ||
+	     le16toh(ep->rx_pkt_length) != 60 ||
+	     le16toh(ep->tx_pkt_length) != 60) :
+	    (ep->link_type != NG_HCI_LINK_SCO ||
+	     ep->air_mode != NG_HCI_AIR_MODE_CVSD)) || handle > 0x0eff ||
+	    ng_hci_con_by_handle(unit, handle) != NULL)) {
+		/* Wire eSCO type 2 must not become an internal LE-public link. */
+		status = 0x11; /* Unsupported Feature or Parameter Value */
+		if (ng_hci_con_by_handle(unit, handle) == NULL)
+			sync_con_disconnect(unit, handle);
+	}
+	if (status == 0) {
+		con->con_handle = handle;
+		con->encryption_mode = NG_HCI_ENCRYPTION_MODE_NONE;
+	}
+	error = ng_hci_lp_con_cfm(con, status);
+	if (status != 0)
+		ng_hci_free_con(con);
+	else {
+		con->state = NG_HCI_CON_OPEN;
+		if (error != 0)
+			sync_con_disconnect(unit, handle);
+	}
+out:
+	NG_FREE_M(event);
+	return (error);
+}
+
 /* Connection request event */
 static int
 con_req(ng_hci_unit_p unit, struct mbuf *event)
@@ -811,6 +919,35 @@ con_req(ng_hci_unit_p unit, struct mbuf *event)
 		return (ENOBUFS);
 
 	ep = mtod(event, ng_hci_con_req_ep *);
+
+	/* eSCO is not implemented; wire type 2 is not NG_HCI_LINK_LE_PUBLIC. */
+	if (ep->link_type != NG_HCI_LINK_ACL &&
+	    ep->link_type != NG_HCI_LINK_SCO) {
+		if (ep->link_type == 0x02) {
+			struct {
+				ng_hci_cmd_pkt_t hdr;
+				ng_hci_reject_sync_con_cp cp;
+			} __attribute__ ((packed)) *req;
+			struct mbuf *m;
+
+			MGETHDR(m, M_NOWAIT, MT_DATA);
+			if (m != NULL) {
+				m->m_pkthdr.len = m->m_len = sizeof(*req);
+				req = mtod(m, void *);
+				req->hdr.type = NG_HCI_CMD_PKT;
+				req->hdr.length = sizeof(req->cp);
+				req->hdr.opcode = htole16(NG_HCI_OPCODE(
+				    NG_HCI_OGF_LINK_CONTROL, NG_HCI_OCF_REJECT_SYNC_CON));
+				req->cp.bdaddr = ep->bdaddr;
+				req->cp.reason = 0x11;
+				NG_BT_MBUFQ_ENQUEUE(&unit->cmdq, m);
+				if (!(unit->state & NG_HCI_UNIT_COMMAND_PENDING))
+					ng_hci_send_command(unit);
+			}
+		}
+		NG_FREE_M(event);
+		return (EOPNOTSUPP);
+	}
 
 	/*
 	 * Find the first connection descriptor that matches the following:

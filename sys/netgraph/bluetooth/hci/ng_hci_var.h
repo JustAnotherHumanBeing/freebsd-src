@@ -131,6 +131,9 @@ typedef struct ng_hci_unit {
 	bdaddr_t			bdaddr;         /* unit address */
 	u_int8_t			features[NG_HCI_FEATURES_SIZE];
 					                /* LMP features */
+	u_int8_t			commands[64];   /* supported HCI commands */
+	u_int8_t			commands_valid;
+	u_int8_t			sco_flow_control;
 
 	ng_hci_node_link_policy_mask_ep	link_policy_mask; /* link policy mask */
 	ng_hci_node_packet_mask_ep	packet_mask;	/* packet mask */
@@ -175,9 +178,12 @@ typedef struct ng_hci_unit_con {
 #define NG_HCI_CON_TIMEOUT_PENDING		(1 << 0)
 #define NG_HCI_CON_NOTIFY_ACL			(1 << 1)
 #define NG_HCI_CON_NOTIFY_SCO			(1 << 2)
+#define NG_HCI_CON_SYNC_SETUP			(1 << 3)
+#define NG_HCI_CON_MSBC				(1 << 4)
 
 	bdaddr_t			bdaddr;          /* remote address */
 	u_int16_t			con_handle;      /* con. handle */
+	u_int16_t			sync_acl_handle; /* parent of pending SCO */
 
 	u_int8_t			link_type;       /* ACL or SCO */
 	u_int8_t			encryption_mode; /* none, p2p, ... */
